@@ -11,6 +11,6 @@ Built with **libGDX 1.14** (OpenGL ES 3D with real-time dynamic shadows) and **B
 - **Procedural Stadium Sound Effects:** Kick thump, referee whistle, crowd cheer, net swish, metallic post clang, glove save, wall block, and crowd miss groan.
 
 ## Install on Pixel
-1. On your Pixel browser (signed in to GitHub), open [`releases/FreeKick3D-v1.0.apk`](releases/FreeKick3D-v1.0.apk) and tap **Download raw file**.
-2. Tap the downloaded `FreeKick3D-v1.0.apk` and allow installing from your browser if prompted.
-3. Tap **Install** and launch **FreeKick 3D**!
+1. On your Pixel browser (signed in to GitHub), open [`releases/FreeKick3D-v1.1.apk`](releases/FreeKick3D-v1.1.apk) and tap **Download raw file**.
+2. Tap the downloaded `FreeKick3D-v1.1.apk` to install (upgrades directly over v1.0 while keeping your saved levels!).
+3. Launch **FreeKick 3D**!

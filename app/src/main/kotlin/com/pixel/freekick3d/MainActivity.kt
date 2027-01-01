@@ -21,6 +21,7 @@ import com.pixel.freekick3d.game.KickParameters
 import com.pixel.freekick3d.game.LevelConfig
 import com.pixel.freekick3d.game.LevelRepository
 import com.pixel.freekick3d.game.SharedPrefsSaveStorage
+import com.pixel.freekick3d.physics.ShotDetails
 import com.pixel.freekick3d.physics.ShotOutcome
 import com.pixel.freekick3d.render.FreeKick3DGame
 import com.pixel.freekick3d.render.GameHudCallbacks
@@ -39,6 +40,7 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
     private lateinit var tierBadgeText: TextView
     private lateinit var tipPillText: TextView
     private lateinit var telemetryPillText: TextView
+    private lateinit var slowMoBadgeText: TextView
     private lateinit var soundButton: TextView
     private lateinit var quickRetryButton: TextView
 
@@ -46,6 +48,8 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
     private lateinit var resultHeadline: TextView
     private lateinit var resultSubline: TextView
     private lateinit var resultStarsText: TextView
+    private lateinit var shotDetailsGrid: GridLayout
+    private lateinit var slowMoReplayBtn: TextView
     private lateinit var primaryActionBtn: TextView
     private lateinit var secondaryActionBtn: TextView
 
@@ -76,7 +80,7 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
             useAccelerometer = false
             useCompass = false
             useGyroscope = false
-            numSamples = 2 // 2x MSAA for crisp edges on Pixel
+            numSamples = 2
             r = 8; g = 8; b = 8; a = 8
             depth = 24
         }
@@ -95,6 +99,16 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
         buildLevelSelectOverlay(root)
 
         setContentView(root)
+    }
+
+    override fun onPause() {
+        soundManager.onPause()
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        soundManager.onResume()
     }
 
     override fun onDestroy() {
@@ -116,7 +130,6 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
     }
 
     private fun buildHudOverlay(root: FrameLayout) {
-        // === TOP BROADCAST HUD ===
         val topContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(38), dp(14), dp(8))
@@ -161,7 +174,7 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
         )
 
         levelMetaText = TextView(this).apply {
-            text = "15.0m · No Wall · Unlimited Tries"
+            text = "15.0m · No Wall"
             setTextColor(Color.argb(215, 210, 224, 240))
             textSize = 11.5f
         }
@@ -173,7 +186,6 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
 
-        // Action pills on right: Levels + Sound
         val levelsBtn = TextView(this).apply {
             text = "Levels"
             setTextColor(Color.WHITE)
@@ -214,9 +226,8 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
         )
         topContainer.addView(topRow)
 
-        // Coaching tip pill
         tipPillText = TextView(this).apply {
-            text = "Swipe up toward either corner to score!"
+            text = "Draw a C-arc to curve the ball, or swipe straight!"
             setTextColor(Color.argb(240, 235, 248, 255))
             textSize = 12f
             gravity = Gravity.CENTER
@@ -231,7 +242,6 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
             },
         )
 
-        // Shot speed + spin telemetry pill
         telemetryPillText = TextView(this).apply {
             visibility = View.GONE
             setTextColor(Color.rgb(125, 245, 255))
@@ -249,12 +259,30 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
             },
         )
 
+        // TV Broadcast Slow-Mo Live Indicator Badge
+        slowMoBadgeText = TextView(this).apply {
+            visibility = View.GONE
+            text = "●  SLOW-MO REPLAY  ·  0.28×"
+            setTextColor(Color.WHITE)
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = pillBg(Color.argb(220, 195, 32, 48), cornerDp = 12, strokeColor = Color.argb(180, 255, 210, 120), strokeDp = 1)
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+        }
+        topContainer.addView(
+            slowMoBadgeText,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(6)
+                gravity = Gravity.CENTER_HORIZONTAL
+            },
+        )
+
         root.addView(
             topContainer,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP),
         )
 
-        // Quick instant-retry button in bottom-right while watching flight or ready
         quickRetryButton = TextView(this).apply {
             text = "Reset Ball"
             visibility = View.GONE
@@ -275,30 +303,49 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
             },
         )
 
-        // === POST-SHOT RESULT BANNER CARD ===
+        // === POST-SHOT RESULT & SLOW-MO DETAILS CARD ===
         resultCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             visibility = View.GONE
-            background = pillBg(Color.argb(225, 11, 17, 29), cornerDp = 22, strokeColor = Color.argb(140, 255, 255, 255), strokeDp = 1)
-            setPadding(dp(20), dp(16), dp(20), dp(16))
+            background = pillBg(Color.argb(228, 10, 16, 28), cornerDp = 22, strokeColor = Color.argb(140, 255, 255, 255), strokeDp = 1)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
         }
 
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
         resultHeadline = TextView(this).apply {
-            textSize = 24f
+            textSize = 22f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
         }
         resultStarsText = TextView(this).apply {
-            textSize = 22f
+            textSize = 20f
             setTextColor(Color.rgb(255, 210, 50))
             gravity = Gravity.CENTER
         }
+        headerRow.addView(resultHeadline)
+        headerRow.addView(
+            resultStarsText,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(10)
+            },
+        )
+
         resultSubline = TextView(this).apply {
-            textSize = 12.5f
-            setTextColor(Color.argb(220, 210, 224, 240))
+            textSize = 12f
+            setTextColor(Color.argb(215, 200, 218, 238))
             gravity = Gravity.CENTER
+        }
+
+        // 3x2 Shot Details Breakdown Grid (shown on goal / slow-mo recap!)
+        shotDetailsGrid = GridLayout(this).apply {
+            columnCount = 3
+            visibility = View.GONE
+            setPadding(0, dp(8), 0, dp(8))
         }
 
         val btnRow = LinearLayout(this).apply {
@@ -306,49 +353,125 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
             gravity = Gravity.CENTER
         }
 
+        slowMoReplayBtn = TextView(this).apply {
+            text = "Slow-Mo ↻"
+            visibility = View.GONE
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(255, 224, 120))
+            gravity = Gravity.CENTER
+            background = pillBg(Color.argb(225, 58, 38, 18), cornerDp = 13, strokeColor = Color.argb(150, 255, 200, 70), strokeDp = 1)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setOnClickListener { game.requestReplaySlowMo() }
+        }
         secondaryActionBtn = TextView(this).apply {
             text = "Replay"
-            textSize = 14f
+            textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            background = pillBg(Color.argb(220, 44, 56, 78), cornerDp = 14)
-            setPadding(dp(18), dp(11), dp(18), dp(11))
+            background = pillBg(Color.argb(220, 44, 56, 78), cornerDp = 13)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
         }
         primaryActionBtn = TextView(this).apply {
             text = "Try Again"
-            textSize = 14.5f
+            textSize = 13.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            background = pillBg(Color.rgb(16, 165, 115), cornerDp = 14)
-            setPadding(dp(22), dp(11), dp(22), dp(11))
+            background = pillBg(Color.rgb(16, 165, 115), cornerDp = 13)
+            setPadding(dp(18), dp(10), dp(18), dp(10))
         }
+
+        btnRow.addView(
+            slowMoReplayBtn,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(8)
+            },
+        )
         btnRow.addView(
             secondaryActionBtn,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = dp(10)
+                marginEnd = dp(8)
             },
         )
         btnRow.addView(primaryActionBtn)
 
-        resultCard.addView(resultHeadline)
-        resultCard.addView(resultStarsText)
+        resultCard.addView(headerRow)
         resultCard.addView(
             resultSubline,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(4)
-                bottomMargin = dp(14)
+                topMargin = dp(2)
             },
         )
-        resultCard.addView(btnRow)
+        resultCard.addView(
+            shotDetailsGrid,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+        )
+        resultCard.addView(
+            btnRow,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(6)
+            },
+        )
 
         root.addView(
             resultCard,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
-                setMargins(dp(18), dp(12), dp(18), dp(30))
+                setMargins(dp(14), dp(10), dp(14), dp(24))
             },
         )
+    }
+
+    private fun populateShotDetailsGrid(details: ShotDetails) {
+        shotDetailsGrid.removeAllViews()
+        val bendText = if (details.lateralBendMeters >= 0.25f) {
+            String.format(Locale.US, "%.1fm", details.lateralBendMeters)
+        } else {
+            "Straight"
+        }
+        val items = listOf(
+            "SPEED" to String.format(Locale.US, "%.0f km/h", details.speedKmh),
+            "SPIN" to String.format(Locale.US, "%.0f RPM", details.spinRpm),
+            "CURVE BEND" to bendText,
+            "APEX HEIGHT" to String.format(Locale.US, "%.1fm", details.apexHeightMeters),
+            "DISTANCE" to String.format(Locale.US, "%.1fm", details.distanceMeters),
+            "FLIGHT TIME" to String.format(Locale.US, "%.2fs", details.flightTimeSec),
+        )
+
+        for ((label, value) in items) {
+            val cell = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                background = pillBg(Color.argb(170, 20, 30, 48), cornerDp = 10, strokeColor = Color.argb(55, 130, 210, 255), strokeDp = 1)
+                setPadding(dp(6), dp(6), dp(6), dp(6))
+            }
+            val labelTv = TextView(this).apply {
+                text = label
+                textSize = 9.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.argb(190, 150, 185, 220))
+                gravity = Gravity.CENTER
+            }
+            val valTv = TextView(this).apply {
+                text = value
+                textSize = 13.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+            }
+            cell.addView(labelTv)
+            cell.addView(valTv)
+
+            val lp = GridLayout.LayoutParams().apply {
+                width = 0
+                height = GridLayout.LayoutParams.WRAP_CONTENT
+                columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
+                setMargins(dp(3), dp(3), dp(3), dp(3))
+            }
+            shotDetailsGrid.addView(cell, lp)
+        }
+        shotDetailsGrid.visibility = View.VISIBLE
     }
 
     private fun buildLevelSelectOverlay(root: FrameLayout) {
@@ -399,18 +522,13 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
         headerRow.addView(closeBtn)
         sheet.addView(headerRow)
 
-        val scroll = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = true
-        }
+        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = true }
         levelGrid = GridLayout(this).apply {
             columnCount = 3
             setPadding(0, dp(14), 0, dp(16))
         }
         scroll.addView(levelGrid)
-        sheet.addView(
-            scroll,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
-        )
+        sheet.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         levelSelectOverlay.addView(
             sheet,
@@ -461,13 +579,8 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
                 setTextColor(Color.WHITE)
                 gravity = Gravity.CENTER
             }
-            val starStr = if (unlocked) {
-                "★".repeat(stars) + "☆".repeat(3 - stars)
-            } else {
-                "🔒"
-            }
             val starsView = TextView(this).apply {
-                text = starStr
+                text = if (unlocked) "★".repeat(stars) + "☆".repeat(3 - stars) else "🔒"
                 textSize = 13f
                 setTextColor(if (stars > 0) Color.rgb(255, 210, 55) else Color.argb(170, 180, 195, 215))
                 gravity = Gravity.CENTER
@@ -503,11 +616,14 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
 
     private fun hideResultCard() {
         resultCard.visibility = View.GONE
+        shotDetailsGrid.visibility = View.GONE
+        slowMoReplayBtn.visibility = View.GONE
         telemetryPillText.visibility = View.GONE
+        slowMoBadgeText.visibility = View.GONE
         quickRetryButton.visibility = View.GONE
     }
 
-    // === GameHudCallbacks (called from GL thread -> post to UI thread) ===
+    // === GameHudCallbacks ===
     override fun onLevelLoaded(level: LevelConfig, attempts: Int) {
         runOnUiThread {
             currentLevelConfig = level
@@ -543,9 +659,9 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
         runOnUiThread {
             tipPillText.visibility = View.GONE
             val curlLabel = when {
-                kick.curlNormalized > 0.14f -> "↶ Left Curl"
-                kick.curlNormalized < -0.14f -> "↷ Right Curl"
-                else -> "↑ Driven"
+                kick.curlNormalized > 0.10f -> "↶ Left Curl"
+                kick.curlNormalized < -0.10f -> "↷ Right Curl"
+                else -> "↑ Straight Drive"
             }
             telemetryPillText.text = String.format(
                 Locale.US,
@@ -563,6 +679,7 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
         outcome: ShotOutcome,
         starsEarned: Int,
         kick: KickParameters?,
+        details: ShotDetails?,
         unlockedNext: Boolean,
     ) {
         runOnUiThread {
@@ -576,11 +693,19 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
                 resultStarsText.visibility = View.VISIBLE
                 resultStarsText.text = "★".repeat(starsEarned) + "☆".repeat(3 - starsEarned)
                 val hasNext = currentLevelConfig.levelNumber < LevelRepository.TOTAL_LEVELS
+                val placementNote = details?.let { "${it.placementLabel} · ${it.curlLabel}" } ?: "Great strike!"
                 resultSubline.text = when {
-                    unlockedNext -> "Level ${currentLevelConfig.levelNumber + 1} unlocked & saved!"
-                    hasNext -> "Great strike! Progress saved."
-                    else -> "CHAMPION! You conquered all 30 levels!"
+                    unlockedNext -> "$placementNote  ·  Level ${currentLevelConfig.levelNumber + 1} unlocked!"
+                    hasNext -> placementNote
+                    else -> "$placementNote  ·  All 30 levels conquered!"
                 }
+
+                if (details != null) {
+                    populateShotDetailsGrid(details)
+                } else {
+                    shotDetailsGrid.visibility = View.GONE
+                }
+                slowMoReplayBtn.visibility = View.VISIBLE
 
                 secondaryActionBtn.text = "Replay"
                 secondaryActionBtn.setOnClickListener {
@@ -589,14 +714,14 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
                 }
                 if (hasNext) {
                     primaryActionBtn.text = "Next Level →"
-                    primaryActionBtn.background = pillBg(Color.rgb(16, 165, 115), cornerDp = 14)
+                    primaryActionBtn.background = pillBg(Color.rgb(16, 165, 115), cornerDp = 13)
                     primaryActionBtn.setOnClickListener {
                         hideResultCard()
                         game.requestLoadLevel(currentLevelConfig.levelNumber + 1)
                     }
                 } else {
                     primaryActionBtn.text = "All Levels"
-                    primaryActionBtn.background = pillBg(Color.rgb(212, 152, 20), cornerDp = 14)
+                    primaryActionBtn.background = pillBg(Color.rgb(212, 152, 20), cornerDp = 13)
                     primaryActionBtn.setOnClickListener {
                         hideResultCard()
                         openLevelSelector()
@@ -604,11 +729,15 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
                 }
             } else {
                 resultStarsText.visibility = View.GONE
-                resultSubline.text = "Unlimited tries — follow the ghost flight track to adjust!"
+                slowMoReplayBtn.visibility = View.GONE
+                shotDetailsGrid.visibility = View.GONE
+                val bendHint = details?.takeIf { it.lateralBendMeters >= 0.3f }
+                    ?.let { String.format(Locale.US, "Curve: %.1fm · ", it.lateralBendMeters) } ?: ""
+                resultSubline.text = "${bendHint}Unlimited tries — use the ghost track to adjust!"
                 secondaryActionBtn.text = "Levels"
                 secondaryActionBtn.setOnClickListener { openLevelSelector() }
                 primaryActionBtn.text = "Try Again ↻"
-                primaryActionBtn.background = pillBg(Color.rgb(24, 128, 224), cornerDp = 14)
+                primaryActionBtn.background = pillBg(Color.rgb(24, 128, 224), cornerDp = 13)
                 primaryActionBtn.setOnClickListener {
                     hideResultCard()
                     game.requestRetry()
@@ -616,6 +745,15 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
             }
 
             resultCard.visibility = View.VISIBLE
+        }
+    }
+
+    override fun onSlowMoStateChanged(isPlayingSlowMo: Boolean) {
+        runOnUiThread {
+            slowMoBadgeText.visibility = if (isPlayingSlowMo) View.VISIBLE else View.GONE
+            if (isPlayingSlowMo) {
+                telemetryPillText.visibility = View.GONE
+            }
         }
     }
 }
