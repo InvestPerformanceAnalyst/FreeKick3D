@@ -107,6 +107,7 @@ data class ReplayFrame(
     val goalieStridePhase: Float,
     val goalieReaction: GoalieReaction,
     val netRipple: Float,
+    val kickerFollowThroughSec: Float = 0f,
 )
 
 data class WallPlayerState(
@@ -625,6 +626,7 @@ class BulletFreeKickWorld(
                 goalieStridePhase = goalie.stridePhase,
                 goalieReaction = goalie.reaction,
                 netRipple = netRippleStrength,
+                kickerFollowThroughSec = flightTimeSec,
             )
         )
     }

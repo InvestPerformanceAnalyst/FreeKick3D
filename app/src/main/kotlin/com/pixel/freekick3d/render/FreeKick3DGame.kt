@@ -26,10 +26,13 @@ import com.badlogic.gdx.math.Matrix4
 import com.badlogic.gdx.math.Quaternion
 import com.badlogic.gdx.math.Vector3
 import com.pixel.freekick3d.audio.SoundEffectsManager
+import com.pixel.freekick3d.game.FootPart
 import com.pixel.freekick3d.game.GameSaveManager
 import com.pixel.freekick3d.game.KickParameters
 import com.pixel.freekick3d.game.LevelConfig
 import com.pixel.freekick3d.game.LevelRepository
+import com.pixel.freekick3d.game.PrecisionKickCalculator
+import com.pixel.freekick3d.game.PrecisionShotInput
 import com.pixel.freekick3d.game.ShotStyle
 import com.pixel.freekick3d.game.SwipeAnalyzer
 import com.pixel.freekick3d.game.SwipeSample
@@ -43,10 +46,16 @@ import com.pixel.freekick3d.physics.ShotPhase
 import com.pixel.freekick3d.physics.TrailPoint
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.sin
 import kotlin.random.Random
+
+enum class ControlMode {
+    SWIPE,
+    PRECISION,
+}
 
 interface GameHudCallbacks {
     fun onLevelLoaded(level: LevelConfig, attempts: Int)
@@ -59,6 +68,7 @@ interface GameHudCallbacks {
         unlockedNext: Boolean,
     )
     fun onSlowMoStateChanged(isPlayingSlowMo: Boolean)
+    fun onPrecisionAimDragged(newAimDeg: Float)
 }
 
 class FreeKick3DGame(
@@ -104,11 +114,33 @@ class FreeKick3DGame(
     private val rng = Random(777)
     private var spinSparkAccum = 0f
 
-    // Articulated human character parts (knees, elbows, torso, head, gloves)
+    // Articulated human character parts (wall defenders, goalkeeper, and Precision Mode striker!)
     private lateinit var defenderParts: ArticulatedHumanModels
     private lateinit var goalieParts: ArticulatedHumanModels
+    private lateinit var kickerParts: ArticulatedHumanModels
     private val defenderInstances = mutableListOf<ArticulatedHumanInstance>()
     private lateinit var goalieInstance: ArticulatedHumanInstance
+    private lateinit var kickerInstance: ArticulatedHumanInstance
+
+    // Precision Mode & 3D Striker kick simulation state
+    @Volatile
+    var controlMode: ControlMode = ControlMode.SWIPE
+        private set
+
+    @Volatile
+    var precisionInput: PrecisionShotInput = PrecisionShotInput()
+        private set
+
+    private var kickerRunning = false
+    private var kickerRunTimeSec = 0f
+    private var kickerStrikeTriggered = false
+    private var kickerFollowThroughSec = 0f
+    private var activeKickSnapshot: PrecisionShotInput = PrecisionShotInput()
+    private var pendingPrecisionKickParams: KickParameters? = null
+    private var aimDragLastX = 0f
+    private var isDraggingAim = false
+
+    private val kickerContactTimeSec = 0.60f
 
     private val swipeSamples = mutableListOf<SwipeSample>()
     private var isSwiping = false
@@ -143,6 +175,9 @@ class FreeKick3DGame(
 
     @Volatile
     private var pendingStartSlowMoReplay = false
+
+    @Volatile
+    private var pendingLaunchPrecisionKick = false
 
     @Volatile
     var inputLockedByOverlay: Boolean = false
@@ -222,8 +257,15 @@ class FreeKick3DGame(
 
         Gdx.input.inputProcessor = object : InputAdapter() {
             override fun touchDown(screenX: Int, screenY: Int, pointer: Int, button: Int): Boolean {
-                if (pointer != 0 || inputLockedByOverlay || isPlayingSlowMo) return false
+                if (pointer != 0 || inputLockedByOverlay || isPlayingSlowMo || kickerRunning) return false
                 if (physicsWorld.phase != ShotPhase.READY) return false
+
+                if (controlMode == ControlMode.PRECISION) {
+                    isDraggingAim = true
+                    aimDragLastX = screenX.toFloat()
+                    return true
+                }
+
                 swipeSamples.clear()
                 swipeSamples.add(SwipeSample(screenX.toFloat(), screenY.toFloat(), System.currentTimeMillis()))
                 isSwiping = true
@@ -231,7 +273,19 @@ class FreeKick3DGame(
             }
 
             override fun touchDragged(screenX: Int, screenY: Int, pointer: Int): Boolean {
-                if (pointer != 0 || !isSwiping || inputLockedByOverlay) return false
+                if (pointer != 0 || inputLockedByOverlay) return false
+
+                if (controlMode == ControlMode.PRECISION && isDraggingAim) {
+                    val dx = screenX.toFloat() - aimDragLastX
+                    aimDragLastX = screenX.toFloat()
+                    val deltaDeg = (dx / screenDensity) * 0.12f
+                    val nextAim = (precisionInput.aimDeg + deltaDeg).coerceIn(-22f, 22f)
+                    precisionInput = precisionInput.copy(aimDeg = nextAim)
+                    hudCallbacks.onPrecisionAimDragged(nextAim)
+                    return true
+                }
+
+                if (!isSwiping) return false
                 val now = System.currentTimeMillis()
                 val last = swipeSamples.lastOrNull()
                 if (last == null || hypot((screenX - last.xPx).toDouble(), (screenY - last.yPx).toDouble()) >= 3.5) {
@@ -241,7 +295,12 @@ class FreeKick3DGame(
             }
 
             override fun touchUp(screenX: Int, screenY: Int, pointer: Int, button: Int): Boolean {
-                if (pointer != 0 || !isSwiping) return false
+                if (pointer != 0) return false
+                if (isDraggingAim) {
+                    isDraggingAim = false
+                    return true
+                }
+                if (!isSwiping) return false
                 isSwiping = false
                 if (inputLockedByOverlay || physicsWorld.phase != ShotPhase.READY) {
                     swipeSamples.clear()
@@ -260,18 +319,36 @@ class FreeKick3DGame(
                 swipeSamples.clear()
 
                 if (kick != null) {
-                    physicsWorld.launchBall(kick)
-                    saveManager.recordAttempt()
-                    soundManager.playKick(kick.powerNormalized)
-                    if (abs(kick.curlNormalized) > 0.25f || kick.powerNormalized > 0.65f) {
-                        soundManager.playSpinWhoosh(abs(kick.curlNormalized).coerceAtLeast(kick.powerNormalized * 0.6f))
-                    }
-                    spawnTurfKickBurst(physicsWorld.level.ballX, physicsWorld.level.ballZ, kick)
-                    hudCallbacks.onKickLaunched(kick, physicsWorld.attemptsOnCurrentLevel)
+                    executeBallLaunch(kick)
                 }
                 return true
             }
         }
+    }
+
+    private fun executeBallLaunch(kick: KickParameters) {
+        physicsWorld.launchBall(kick)
+        saveManager.recordAttempt()
+        soundManager.playKick(kick.powerNormalized)
+        if (abs(kick.curlNormalized) > 0.22f || kick.powerNormalized > 0.65f || kick.shotStyle == ShotStyle.ELEVATOR_KNUCKLE) {
+            soundManager.playSpinWhoosh(
+                maxOf(abs(kick.curlNormalized), kick.knuckleIntensity, kick.powerNormalized * 0.6f),
+            )
+        }
+        spawnTurfKickBurst(physicsWorld.level.ballX, physicsWorld.level.ballZ, kick)
+        hudCallbacks.onKickLaunched(kick, physicsWorld.attemptsOnCurrentLevel)
+    }
+
+    fun setControlMode(mode: ControlMode) {
+        controlMode = mode
+    }
+
+    fun updatePrecisionInput(input: PrecisionShotInput) {
+        precisionInput = input
+    }
+
+    fun requestPrecisionKick() {
+        pendingLaunchPrecisionKick = true
     }
 
     fun requestLoadLevel(levelNumber: Int) {
@@ -284,6 +361,14 @@ class FreeKick3DGame(
 
     fun requestReplaySlowMo() {
         pendingStartSlowMoReplay = true
+    }
+
+    private fun resetKickerState() {
+        kickerRunning = false
+        kickerRunTimeSec = 0f
+        kickerStrikeTriggered = false
+        kickerFollowThroughSec = 0f
+        pendingPrecisionKickParams = null
     }
 
     private fun stopSlowMo() {
@@ -316,6 +401,7 @@ class FreeKick3DGame(
 
     private fun loadLevelInternal(config: LevelConfig) {
         stopSlowMo()
+        resetKickerState()
         clearParticles()
         saveManager.currentLevel = config.levelNumber
         physicsWorld.loadLevel(config, preserveAttempts = false)
@@ -487,8 +573,18 @@ class FreeKick3DGame(
             gloveColor = Color(0.98f, 0.98f, 0.98f, 1f),
             longSleeves = true,
         )
+        kickerParts = createHumanModels(
+            mb = mb,
+            jerseyColor = Color(0.86f, 0.12f, 0.18f, 1f),
+            shortsColor = Color(0.96f, 0.96f, 0.98f, 1f),
+            sockColor = Color(0.86f, 0.12f, 0.18f, 1f),
+            gloveColor = Color(0.84f, 0.66f, 0.54f, 1f),
+            longSleeves = false,
+            cleatColor = Color(1.0f, 0.42f, 0.08f, 1f),
+        )
         repeat(6) { defenderInstances.add(ArticulatedHumanInstance(defenderParts)) }
         goalieInstance = ArticulatedHumanInstance(goalieParts)
+        kickerInstance = ArticulatedHumanInstance(kickerParts)
 
         // 10. Glowing 3D Flight Trail Tracer Beads
         val beadMat = Material(
@@ -528,6 +624,7 @@ class FreeKick3DGame(
         sockColor: Color,
         gloveColor: Color,
         longSleeves: Boolean,
+        cleatColor: Color = Color(0.10f, 0.10f, 0.12f, 1f),
     ): ArticulatedHumanModels {
         val attrs = (Usage.Position or Usage.Normal).toLong()
         val skinMat = Material(ColorAttribute.createDiffuse(0.84f, 0.66f, 0.54f, 1f))
@@ -538,7 +635,7 @@ class FreeKick3DGame(
         )
         val shortsMat = Material(ColorAttribute.createDiffuse(shortsColor))
         val sockMat = Material(ColorAttribute.createDiffuse(sockColor))
-        val cleatMat = Material(ColorAttribute.createDiffuse(0.10f, 0.10f, 0.12f, 1f))
+        val cleatMat = Material(ColorAttribute.createDiffuse(cleatColor))
         val gloveMat = Material(ColorAttribute.createDiffuse(gloveColor))
         val forearmMat = if (longSleeves) jerseyMat else skinMat
 
@@ -567,10 +664,26 @@ class FreeKick3DGame(
         if (pendingRetry) {
             pendingRetry = false
             stopSlowMo()
+            resetKickerState()
             clearParticles()
             physicsWorld.retryCurrentLevel()
             snapCameraToReadyPose()
             hudCallbacks.onLevelLoaded(physicsWorld.level, physicsWorld.attemptsOnCurrentLevel)
+        }
+        if (pendingLaunchPrecisionKick) {
+            pendingLaunchPrecisionKick = false
+            if (physicsWorld.phase == ShotPhase.READY && !kickerRunning && !isPlayingSlowMo) {
+                activeKickSnapshot = precisionInput
+                pendingPrecisionKickParams = PrecisionKickCalculator.compute(
+                    input = activeKickSnapshot,
+                    ballX = physicsWorld.level.ballX,
+                    ballZ = physicsWorld.level.ballZ,
+                )
+                kickerRunning = true
+                kickerRunTimeSec = 0f
+                kickerStrikeTriggered = false
+                kickerFollowThroughSec = 0f
+            }
         }
         if (pendingStartSlowMoReplay) {
             pendingStartSlowMoReplay = false
@@ -588,19 +701,23 @@ class FreeKick3DGame(
         if (isPlayingSlowMo) {
             stepSlowMoReplay(dt)
         } else {
+            stepKickerAnimation(dt)
             physicsWorld.step(dt)
             physicsWorld.getBallTransform(ballTransform)
             ballInstance.transform.set(ballTransform)
             physicsWorld.getBallPosition(ballPos)
 
-            // Emit golden spin sparks in flight when ball has strong curve!
+            // Emit golden spin sparks in flight when ball has strong curve or elevator knuckle!
             if (physicsWorld.phase == ShotPhase.IN_FLIGHT) {
-                val curlMag = abs(physicsWorld.lastKick?.curlNormalized ?: 0f)
-                if (curlMag > 0.22f) {
+                val kick = physicsWorld.lastKick
+                val curlMag = abs(kick?.curlNormalized ?: 0f)
+                val knuckMag = kick?.knuckleIntensity ?: 0f
+                val sparkLevel = maxOf(curlMag, knuckMag)
+                if (sparkLevel > 0.22f) {
                     spinSparkAccum += dt
                     if (spinSparkAccum >= 0.025f) {
                         spinSparkAccum = 0f
-                        spawnSpinSpark(ballPos.x, ballPos.y, ballPos.z, curlMag)
+                        spawnSpinSpark(ballPos.x, ballPos.y, ballPos.z, sparkLevel)
                     }
                 }
             }
@@ -639,12 +756,31 @@ class FreeKick3DGame(
         }
         modelBatch.end()
 
-        // Visible 3D Flight Track Ribbon + Ground Shadow Track + Pre-kick Aim Chevron
+        // Visible 3D Flight Track Ribbon + Ground Shadow Track + Aim Guide / Precision Preview
         render3DFlightTracksAndGuides()
 
         // Live 2D Swipe Ribbon with real-time curve color feedback!
-        if (isSwiping && swipeSamples.size >= 2) {
+        if (controlMode == ControlMode.SWIPE && isSwiping && swipeSamples.size >= 2) {
             renderLiveSwipeRibbon()
+        }
+    }
+
+    private fun stepKickerAnimation(dt: Float) {
+        if (!kickerRunning && !kickerStrikeTriggered) return
+        if (kickerRunning) {
+            kickerRunTimeSec += dt
+            if (!kickerStrikeTriggered && kickerRunTimeSec >= kickerContactTimeSec) {
+                kickerStrikeTriggered = true
+                kickerRunning = false
+                kickerFollowThroughSec = 0f
+                val kick = pendingPrecisionKickParams
+                pendingPrecisionKickParams = null
+                if (kick != null) {
+                    executeBallLaunch(kick)
+                }
+            }
+        } else if (kickerStrikeTriggered) {
+            kickerFollowThroughSec += dt
         }
     }
 
@@ -657,7 +793,6 @@ class FreeKick3DGame(
 
         slowMoTimeSec += dt * slowMoRate
         if (slowMoTimeSec >= slowMoTotalDurationSec) {
-            // Smoothly hold final frame briefly, then exit slow-mo mode while keeping result & Replay button visible
             slowMoTimeSec = slowMoTotalDurationSec
             applyInterpolatedReplayFrame(frames.last(), frames.last(), 0f)
             isPlayingSlowMo = false
@@ -665,7 +800,6 @@ class FreeKick3DGame(
             return
         }
 
-        // Locate surrounding recorded keyframes
         var idx = 0
         while (idx < frames.size - 2 && frames[idx + 1].timeSec < slowMoTimeSec) {
             idx++
@@ -697,7 +831,6 @@ class FreeKick3DGame(
         slowMoNetRipple = lerp(f0.netRipple, f1.netRipple)
         updateNetRippleVisual(slowMoNetRipple)
 
-        // Pose wall defenders from replay keyframes
         val wc = physicsWorld.wallPlayers.size.coerceAtMost(defenderInstances.size)
             .coerceAtMost(f0.wallJumpY.size).coerceAtMost(f1.wallJumpY.size)
         for (i in 0 until wc) {
@@ -709,7 +842,6 @@ class FreeKick3DGame(
             poseDefender(defenderInstances[i], wp.baseX, wp.baseZ, wp.facingYawDeg + turn, wp.heightScale, jy, crouch, recoil)
         }
 
-        // Pose goalkeeper from replay keyframes
         poseGoalie(
             human = goalieInstance,
             gx = lerp(f0.goalieX, f1.goalieX),
@@ -721,6 +853,11 @@ class FreeKick3DGame(
             stridePhase = lerp(f0.goalieStridePhase, f1.goalieStridePhase),
             reaction = f1.goalieReaction,
         )
+
+        if (shouldShowKicker()) {
+            val ft = lerp(f0.kickerFollowThroughSec, f1.kickerFollowThroughSec)
+            poseKicker(activeKickSnapshot, runTimeSec = kickerContactTimeSec, followThroughSec = ft, isRunning = false, hasStruck = true)
+        }
     }
 
     private fun updateSlowMoBroadcastCamera(dt: Float, progress01: Float) {
@@ -761,6 +898,9 @@ class FreeKick3DGame(
         }
     }
 
+    private fun shouldShowKicker(): Boolean =
+        controlMode == ControlMode.PRECISION || kickerRunning || kickerStrikeTriggered
+
     private fun updateLivePlayerPoses() {
         val count = physicsWorld.wallPlayers.size.coerceAtMost(defenderInstances.size)
         for (i in 0 until count) {
@@ -788,6 +928,263 @@ class FreeKick3DGame(
             kneeBend = g.kneeBend,
             stridePhase = g.stridePhase,
             reaction = g.reaction,
+        )
+
+        if (shouldShowKicker()) {
+            val snap = if (kickerRunning || kickerStrikeTriggered) activeKickSnapshot else precisionInput
+            poseKicker(
+                input = snap,
+                runTimeSec = kickerRunTimeSec,
+                followThroughSec = kickerFollowThroughSec,
+                isRunning = kickerRunning,
+                hasStruck = kickerStrikeTriggered,
+            )
+        }
+    }
+
+    /**
+     * Simulates the 3D free-kick taker's authentic stance, run-up, plant foot, power-scaled backswing,
+     * boot-part strike twist (Inside/Laces/Outside/Chip), and follow-through!
+     */
+    private fun poseKicker(
+        input: PrecisionShotInput,
+        runTimeSec: Float,
+        followThroughSec: Float,
+        isRunning: Boolean,
+        hasStruck: Boolean,
+    ) {
+        val bx = physicsWorld.level.ballX
+        val bz = physicsWorld.level.ballZ
+        val dist = hypot(bx.toDouble(), bz.toDouble()).toFloat().coerceAtLeast(1f)
+        val baseForwardX = -bx / dist
+        val baseForwardZ = -bz / dist
+        val baseRightX = -baseForwardZ
+        val baseRightZ = baseForwardX
+
+        val aimRad = Math.toRadians(input.aimDeg.toDouble()).toFloat()
+        val shotDirX = baseForwardX * cos(aimRad) + baseRightX * sin(aimRad)
+        val shotDirZ = baseForwardZ * cos(aimRad) + baseRightZ * sin(aimRad)
+        val shotRightX = -shotDirZ
+        val shotRightZ = shotDirX
+
+        val foot = input.footPart
+        val approachRad = Math.toRadians(foot.approachAngleDeg.toDouble()).toFloat()
+        // Vector pointing backward along the run-up approach path from the ball
+        val backDirX = -(shotDirX * cos(approachRad) + shotRightX * sin(approachRad))
+        val backDirZ = -(shotDirZ * cos(approachRad) + shotRightZ * sin(approachRad))
+
+        // Plant spot sits ~0.34m left of ball (or slightly right for outside-foot) & ~0.30m behind ball
+        val lateralPlant = if (foot == FootPart.OUTSIDE) -0.44f else -0.34f
+        val plantX = bx + shotRightX * lateralPlant - shotDirX * 0.28f
+        val plantZ = bz + shotRightZ * lateralPlant - shotDirZ * 0.28f
+
+        val startX = plantX + backDirX * foot.runUpDistMeters
+        val startZ = plantZ + backDirZ * foot.runUpDistMeters
+
+        val runPhase01 = when {
+            hasStruck -> 1f
+            isRunning -> (runTimeSec / (kickerContactTimeSec * 0.78f)).coerceIn(0f, 1f)
+            else -> 0f
+        }
+        // Smooth ease-in sprint toward the ball
+        val easeRun = runPhase01 * runPhase01 * (3f - 2f * runPhase01)
+        val curX = startX + (plantX - startX) * easeRun
+        val curZ = startZ + (plantZ - startZ) * easeRun
+
+        // Facing yaw: faces ball/goal along approach during run-up, then turns through shot direction on follow-through
+        val approachYawDeg = Math.toDegrees(atan2((-backDirX).toDouble(), (-backDirZ).toDouble())).toFloat()
+        val shotYawDeg = Math.toDegrees(atan2(shotDirX.toDouble(), shotDirZ.toDouble())).toFloat()
+        val followFrac = (followThroughSec / 0.36f).coerceIn(0f, 1f)
+        val torsoTwist = when {
+            hasStruck -> {
+                val swingTurn = if (foot == FootPart.OUTSIDE) -26f else 28f
+                swingTurn * sin(followFrac * PI * 0.5).toFloat()
+            }
+            isRunning && runTimeSec > kickerContactTimeSec * 0.74f -> {
+                val wind = ((runTimeSec - kickerContactTimeSec * 0.74f) / (kickerContactTimeSec * 0.26f)).coerceIn(0f, 1f)
+                val openHip = if (foot == FootPart.OUTSIDE) 18f else -22f
+                openHip * wind
+            }
+            else -> 0f
+        }
+        val curYawDeg = approachYawDeg + (shotYawDeg - approachYawDeg) * easeRun + torsoTwist
+
+        // Compute kicking leg (Right) and plant leg (Left) angles & body lean!
+        var leftHipDeg = 0f
+        var leftKneeDeg = 0f
+        var rightHipDeg = 0f
+        var rightKneeDeg = 0f
+        var rightFootTwistDeg = 0f
+        var bodyLeanX = 0f
+        var bodyLeanZ = 0f
+        var bobY = 0f
+        var leftArmSpread = -20f
+        var rightArmSpread = 20f
+        var leftArmSwingX = 0f
+        var rightArmSwingX = 0f
+
+        when {
+            !isRunning && !hasStruck -> {
+                // Iconic ready stance (Laces = wide Ronaldo stance; Inside/Outside = poised lean)
+                val breath = sin(animTime * 3.0f)
+                bodyLeanX = 4f + breath * 1.5f
+                if (foot == FootPart.LACES) {
+                    leftArmSpread = -32f
+                    rightArmSpread = 32f
+                    leftKneeDeg = 8f
+                    rightKneeDeg = 8f
+                } else {
+                    leftArmSpread = -18f
+                    rightArmSpread = 18f
+                    leftKneeDeg = 12f
+                    rightKneeDeg = 10f
+                }
+            }
+            isRunning -> {
+                val strideT = runTimeSec * 14.5f
+                if (runTimeSec < kickerContactTimeSec * 0.74f) {
+                    // Sprint run-up strides!
+                    val sWave = sin(strideT)
+                    leftHipDeg = sWave * 42f
+                    rightHipDeg = -sWave * 42f
+                    leftKneeDeg = (-sWave).coerceAtLeast(0f) * 52f
+                    rightKneeDeg = sWave.coerceAtLeast(0f) * 52f
+                    bodyLeanX = 14f
+                    bobY = abs(sin(strideT)) * 0.08f
+                    leftArmSwingX = -sWave * 36f
+                    rightArmSwingX = sWave * 36f
+                    leftArmSpread = -24f
+                    rightArmSpread = 24f
+                } else {
+                    // Plant & explosive power-scaled backswing!
+                    val swingU = ((runTimeSec - kickerContactTimeSec * 0.74f) / (kickerContactTimeSec * 0.26f)).coerceIn(0f, 1f)
+                    val maxBackswing = 44f + input.power01 * 44f // 44° soft chip -> 88° thunderbolt!
+                    // Cock back (0..0.62), then whip rapidly forward to meet ball at swingU = 1.0!
+                    val kickLegAngle = if (swingU < 0.58f) {
+                        val u = swingU / 0.58f
+                        -maxBackswing * sin(u * PI * 0.5).toFloat()
+                    } else {
+                        val u = (swingU - 0.58f) / 0.42f
+                        -maxBackswing * (1f - u * 1.18f)
+                    }
+                    rightHipDeg = kickLegAngle
+                    rightKneeDeg = if (kickLegAngle < 0f) (-kickLegAngle) * 0.78f else 10f
+                    rightFootTwistDeg = foot.footContactTwistDeg
+                    leftHipDeg = 14f
+                    leftKneeDeg = 22f
+                    bodyLeanX = 12f
+                    // Lean away from ball for Inside curl / Outside trivela!
+                    bodyLeanZ = when (foot) {
+                        FootPart.INSIDE -> 18f * swingU
+                        FootPart.OUTSIDE -> -16f * swingU
+                        FootPart.LACES -> 6f * swingU
+                        FootPart.CHIP -> 4f * swingU
+                    }
+                    leftArmSpread = -68f * swingU - 18f
+                    rightArmSpread = 28f
+                    leftArmSwingX = 24f * swingU
+                    rightArmSwingX = -32f * swingU
+                }
+            }
+            hasStruck -> {
+                // High dramatic follow-through, then settle into watch stance!
+                val powerBoost = 0.65f + input.power01 * 0.55f
+                val settle = ((followThroughSec - 0.35f) / 0.55f).coerceIn(0f, 1f)
+                val peakSwing = sin(followFrac * PI * 0.5).toFloat() * (1f - settle * 0.85f)
+                rightHipDeg = 76f * powerBoost * peakSwing
+                rightKneeDeg = 14f + 22f * settle
+                rightFootTwistDeg = foot.footContactTwistDeg * (1f - settle)
+                leftHipDeg = -8f * peakSwing
+                leftKneeDeg = 16f
+                bodyLeanX = -10f * peakSwing
+                bodyLeanZ = (if (foot == FootPart.OUTSIDE) -14f else 16f) * peakSwing
+                leftArmSpread = -20f - 58f * peakSwing
+                rightArmSpread = 20f + 42f * peakSwing
+                leftArmSwingX = -26f * peakSwing
+                rightArmSwingX = 36f * peakSwing
+                bobY = 0.06f * sin(followFrac * PI).toFloat()
+            }
+        }
+
+        val s = 1.02f
+        tmpRootMatrix.idt()
+            .setToTranslation(curX, bobY, curZ)
+            .rotate(Vector3.Y, curYawDeg)
+            .rotate(Vector3.X, bodyLeanX)
+            .rotate(Vector3.Z, bodyLeanZ)
+
+        val hipY = 0.85f * s
+        val stanceSpread = if (foot == FootPart.LACES && !isRunning && !hasStruck) 0.19f else 0.13f
+
+        // Left (Plant) Leg
+        kickerInstance.leftThigh.transform.set(tmpRootMatrix).mul(
+            tmpLocalMatrix.idt().setToTranslation(-stanceSpread, hipY, 0f)
+                .rotate(Vector3.X, -leftHipDeg).translate(0f, -0.20f * s, 0f)
+        )
+        kickerInstance.leftShin.transform.set(tmpRootMatrix).mul(
+            tmpLocalMatrix.idt().setToTranslation(-stanceSpread, hipY, 0f)
+                .rotate(Vector3.X, -leftHipDeg).translate(0f, -0.39f * s, 0f)
+                .rotate(Vector3.X, leftKneeDeg).translate(0f, -0.19f * s, 0f)
+        )
+        kickerInstance.leftCleat.transform.set(tmpRootMatrix).mul(
+            tmpLocalMatrix.idt().setToTranslation(-stanceSpread, hipY, 0f)
+                .rotate(Vector3.X, -leftHipDeg).translate(0f, -0.39f * s, 0f)
+                .rotate(Vector3.X, leftKneeDeg).translate(0f, -0.39f * s, 0.05f)
+        )
+
+        // Right (Kicking) Leg — pivots powerfully & twists ankle for Inside/Laces/Outside/Chip!
+        kickerInstance.rightThigh.transform.set(tmpRootMatrix).mul(
+            tmpLocalMatrix.idt().setToTranslation(stanceSpread, hipY, 0f)
+                .rotate(Vector3.X, -rightHipDeg).translate(0f, -0.20f * s, 0f)
+        )
+        kickerInstance.rightShin.transform.set(tmpRootMatrix).mul(
+            tmpLocalMatrix.idt().setToTranslation(stanceSpread, hipY, 0f)
+                .rotate(Vector3.X, -rightHipDeg).translate(0f, -0.39f * s, 0f)
+                .rotate(Vector3.X, rightKneeDeg).translate(0f, -0.19f * s, 0f)
+        )
+        kickerInstance.rightCleat.transform.set(tmpRootMatrix).mul(
+            tmpLocalMatrix.idt().setToTranslation(stanceSpread, hipY, 0f)
+                .rotate(Vector3.X, -rightHipDeg).translate(0f, -0.39f * s, 0f)
+                .rotate(Vector3.X, rightKneeDeg).translate(0f, -0.39f * s, 0.05f)
+                .rotate(Vector3.Y, rightFootTwistDeg)
+        )
+
+        // Shorts, Torso, Head
+        kickerInstance.shorts.transform.set(tmpRootMatrix).mul(tmpLocalMatrix.idt().setToTranslation(0f, 0.90f * s, 0f))
+        kickerInstance.torso.transform.set(tmpRootMatrix).mul(tmpLocalMatrix.idt().setToTranslation(0f, 1.28f * s, 0f))
+        kickerInstance.head.transform.set(tmpRootMatrix).mul(tmpLocalMatrix.idt().setToTranslation(0f, 1.67f * s, 0f))
+        kickerInstance.hair.transform.set(tmpRootMatrix).mul(tmpLocalMatrix.idt().setToTranslation(0f, 1.74f * s, -0.01f))
+
+        // Arms for athletic balance
+        val shoulderY = 1.48f * s
+        kickerInstance.leftUpperArm.transform.set(tmpRootMatrix).mul(
+            tmpLocalMatrix.idt().setToTranslation(-0.26f, shoulderY, 0f)
+                .rotate(Vector3.Z, leftArmSpread).rotate(Vector3.X, leftArmSwingX).translate(0f, -0.14f, 0f)
+        )
+        kickerInstance.leftForearm.transform.set(tmpRootMatrix).mul(
+            tmpLocalMatrix.idt().setToTranslation(-0.26f, shoulderY, 0f)
+                .rotate(Vector3.Z, leftArmSpread).rotate(Vector3.X, leftArmSwingX).translate(0f, -0.27f, 0f)
+                .rotate(Vector3.X, -28f).translate(0f, -0.13f, 0.03f)
+        )
+        kickerInstance.leftHand.transform.set(tmpRootMatrix).mul(
+            tmpLocalMatrix.idt().setToTranslation(-0.26f, shoulderY, 0f)
+                .rotate(Vector3.Z, leftArmSpread).rotate(Vector3.X, leftArmSwingX).translate(0f, -0.27f, 0f)
+                .rotate(Vector3.X, -28f).translate(0f, -0.27f, 0.04f)
+        )
+
+        kickerInstance.rightUpperArm.transform.set(tmpRootMatrix).mul(
+            tmpLocalMatrix.idt().setToTranslation(0.26f, shoulderY, 0f)
+                .rotate(Vector3.Z, rightArmSpread).rotate(Vector3.X, rightArmSwingX).translate(0f, -0.14f, 0f)
+        )
+        kickerInstance.rightForearm.transform.set(tmpRootMatrix).mul(
+            tmpLocalMatrix.idt().setToTranslation(0.26f, shoulderY, 0f)
+                .rotate(Vector3.Z, rightArmSpread).rotate(Vector3.X, rightArmSwingX).translate(0f, -0.27f, 0f)
+                .rotate(Vector3.X, -28f).translate(0f, -0.13f, 0.03f)
+        )
+        kickerInstance.rightHand.transform.set(tmpRootMatrix).mul(
+            tmpLocalMatrix.idt().setToTranslation(0.26f, shoulderY, 0f)
+                .rotate(Vector3.Z, rightArmSpread).rotate(Vector3.X, rightArmSwingX).translate(0f, -0.27f, 0f)
+                .rotate(Vector3.X, -28f).translate(0f, -0.27f, 0.04f)
         )
     }
 
@@ -977,6 +1374,11 @@ class FreeKick3DGame(
         for (part in goalieInstance.allParts) {
             if (env != null) batch.render(part, env) else batch.render(part)
         }
+        if (shouldShowKicker()) {
+            for (part in kickerInstance.allParts) {
+                if (env != null) batch.render(part, env) else batch.render(part)
+            }
+        }
     }
 
     // === 3D Particle System ===
@@ -1134,22 +1536,70 @@ class FreeKick3DGame(
         }
         drawTrailLines(physicsWorld.currentTrail, activeCount, isGhost = false)
 
-        if (physicsWorld.phase == ShotPhase.READY && !isPlayingSlowMo) {
+        if (physicsWorld.phase == ShotPhase.READY && !isPlayingSlowMo && !kickerRunning) {
             val bx = physicsWorld.level.ballX
             val bz = physicsWorld.level.ballZ
-            val dist = hypot(bx.toDouble(), bz.toDouble()).toFloat().coerceAtLeast(1f)
-            val fx = -bx / dist
-            val fz = -bz / dist
-            val rx = -fz
-            val rz = fx
+            if (controlMode == ControlMode.PRECISION) {
+                // Live 7.5m 3D launch preview arc from PrecisionKickCalculator (shows exact aim, loft & curl direction!)
+                val preview = PrecisionKickCalculator.compute(precisionInput, bx, bz)
+                var px = bx
+                var py = BulletFreeKickWorld.BALL_RADIUS
+                var pz = bz
+                var vx = preview.velocityX
+                var vy = preview.velocityY
+                var vz = preview.velocityZ
+                val dtStep = 0.024f
+                val steps = 15 // First ~7-9m of flight so you clearly see aim & loft while preserving challenge!
 
-            val pulse = 0.55f + 0.35f * sin(animTime * 4.5f)
-            shapeRenderer.color = Color(0.25f, 0.96f, 0.82f, pulse)
-            val tipX = bx + fx * 2.2f
-            val tipZ = bz + fz * 2.2f
-            shapeRenderer.line(bx + fx * 0.45f, 0.04f, bz + fz * 0.45f, tipX, 0.04f, tipZ)
-            shapeRenderer.line(tipX, 0.04f, tipZ, tipX - fx * 0.48f + rx * 0.35f, 0.04f, tipZ - fz * 0.48f + rz * 0.35f)
-            shapeRenderer.line(tipX, 0.04f, tipZ, tipX - fx * 0.48f - rx * 0.35f, 0.04f, tipZ - fz * 0.48f - rz * 0.35f)
+                for (s in 0 until steps) {
+                    val aero = SwipeAnalyzer.computeAerodynamicForce(
+                        vx, vy, vz, preview.spinX, preview.spinY, preview.spinZ,
+                        windX = physicsWorld.level.windX,
+                        knuckleIntensity = preview.knuckleIntensity,
+                        flightTimeSec = s * dtStep,
+                        flightProgress01 = (s * dtStep * 0.6f).coerceIn(0f, 0.5f),
+                        knuckleSeed = preview.knuckleSeed,
+                    )
+                    val ax = aero[0] / BulletFreeKickWorld.BALL_MASS
+                    val ay = -9.81f + aero[1] / BulletFreeKickWorld.BALL_MASS
+                    val az = aero[2] / BulletFreeKickWorld.BALL_MASS
+                    val nx = px + vx * dtStep
+                    val ny = (py + vy * dtStep).coerceAtLeast(0.05f)
+                    val nz = pz + vz * dtStep
+                    vx += ax * dtStep
+                    vy += ay * dtStep
+                    vz += az * dtStep
+
+                    val fade = 1f - (s.toFloat() / steps.toFloat()) * 0.72f
+                    if (s % 2 == 0) {
+                        when (preview.shotStyle) {
+                            ShotStyle.ELEVATOR_KNUCKLE -> shapeRenderer.color = Color(0.90f, 0.34f, 1.0f, 0.90f * fade)
+                            ShotStyle.CURVE_LEFT, ShotStyle.CURVE_RIGHT -> shapeRenderer.color = Color(1.0f, 0.78f, 0.16f, 0.90f * fade)
+                            ShotStyle.STRAIGHT -> shapeRenderer.color = Color(0.22f, 0.96f, 0.88f, 0.90f * fade)
+                        }
+                        shapeRenderer.line(px, py, pz, nx, ny, nz)
+                        shapeRenderer.line(px, py + 0.025f, pz, nx, ny + 0.025f, nz)
+                        // Ground aim shadow
+                        shapeRenderer.color = Color(1f, 1f, 1f, 0.30f * fade)
+                        shapeRenderer.line(px, 0.035f, pz, nx, 0.035f, nz)
+                    }
+                    px = nx; py = ny; pz = nz
+                }
+            } else {
+                val dist = hypot(bx.toDouble(), bz.toDouble()).toFloat().coerceAtLeast(1f)
+                val fx = -bx / dist
+                val fz = -bz / dist
+                val rx = -fz
+                val rz = fx
+
+                val pulse = 0.55f + 0.35f * sin(animTime * 4.5f)
+                shapeRenderer.color = Color(0.25f, 0.96f, 0.82f, pulse)
+                val tipX = bx + fx * 2.2f
+                val tipZ = bz + fz * 2.2f
+                shapeRenderer.line(bx + fx * 0.45f, 0.04f, bz + fz * 0.45f, tipX, 0.04f, tipZ)
+                shapeRenderer.line(tipX, 0.04f, tipZ, tipX - fx * 0.48f + rx * 0.35f, 0.04f, tipZ - fz * 0.48f + rz * 0.35f)
+                shapeRenderer.line(tipX, 0.04f, tipZ, tipX - fx * 0.48f - rx * 0.35f, 0.04f, tipZ - fz * 0.48f - rz * 0.35f)
+            }
         }
 
         shapeRenderer.end()
@@ -1256,15 +1706,33 @@ class FreeKick3DGame(
         val dist = hypot(bx.toDouble(), bz.toDouble()).toFloat().coerceAtLeast(1f)
         val fx = -bx / dist
         val fz = -bz / dist
-        outPos.set(bx - fx * 5.2f, 2.05f, bz - fz * 5.2f)
-        outLook.set(bx * 0.16f, 1.45f, 0f)
+        if (controlMode == ControlMode.PRECISION) {
+            // Pull back slightly higher & behind so the entire 3D striker, ball, preview arc & goal stay cleanly framed above the Precision panel!
+            outPos.set(bx - fx * 6.9f, 2.55f, bz - fz * 6.9f)
+            outLook.set(bx * 0.18f, 0.85f, 0f)
+        } else {
+            outPos.set(bx - fx * 5.2f, 2.05f, bz - fz * 5.2f)
+            outLook.set(bx * 0.16f, 1.45f, 0f)
+        }
     }
 
     private fun updateCamera(dt: Float) {
         when (physicsWorld.phase) {
             ShotPhase.READY -> {
                 computeReadyCamera(targetCamPos, targetCamLookAt)
-                targetCamPos.y += sin(animTime * 1.4f) * 0.03f
+                if (kickerRunning) {
+                    // Subtle dynamic zoom-in as the striker sprints up to strike!
+                    val runU = (kickerRunTimeSec / kickerContactTimeSec).coerceIn(0f, 1f)
+                    val bx = physicsWorld.level.ballX
+                    val bz = physicsWorld.level.ballZ
+                    val dist = hypot(bx.toDouble(), bz.toDouble()).toFloat().coerceAtLeast(1f)
+                    val fx = -bx / dist
+                    val fz = -bz / dist
+                    targetCamPos.lerp(Vector3(bx - fx * 4.8f, 2.05f, bz - fz * 4.8f), runU * 0.65f)
+                    targetCamLookAt.lerp(Vector3(bx * 0.25f, 1.25f, 0f), runU * 0.65f)
+                } else {
+                    targetCamPos.y += sin(animTime * 1.4f) * 0.03f
+                }
             }
             ShotPhase.IN_FLIGHT, ShotPhase.RESOLVED -> {
                 computeReadyCamera(targetCamPos, targetCamLookAt)
@@ -1326,7 +1794,6 @@ class FreeKick3DGame(
         if (outcome.isGoal) {
             saveManager.recordGoal(currentLevelNum, starsEarned)
             soundManager.playGoalCheer()
-            // Wait 0.60s so ball hits net & crowd roars, then auto-launch 0.28x slow-motion 3D replay!
             pendingSlowMoCountdown = 0.60f
         } else if (outcome == ShotOutcome.WIDE || outcome == ShotOutcome.OVER_BAR) {
             soundManager.playMiss()
@@ -1344,6 +1811,7 @@ class FreeKick3DGame(
         textures.dispose()
         defenderParts.dispose()
         goalieParts.dispose()
+        kickerParts.dispose()
         trailBeadModel.dispose()
         ghostBeadModel.dispose()
         turfParticleModel.dispose()
