@@ -21,6 +21,7 @@ import com.pixel.freekick3d.game.KickParameters
 import com.pixel.freekick3d.game.LevelConfig
 import com.pixel.freekick3d.game.LevelRepository
 import com.pixel.freekick3d.game.SharedPrefsSaveStorage
+import com.pixel.freekick3d.game.ShotStyle
 import com.pixel.freekick3d.physics.ShotDetails
 import com.pixel.freekick3d.physics.ShotOutcome
 import com.pixel.freekick3d.render.FreeKick3DGame
@@ -658,17 +659,21 @@ class MainActivity : AndroidApplication(), GameHudCallbacks {
     override fun onKickLaunched(kick: KickParameters, attempts: Int) {
         runOnUiThread {
             tipPillText.visibility = View.GONE
-            val curlLabel = when {
-                kick.curlNormalized > 0.10f -> "↶ Left Curl"
-                kick.curlNormalized < -0.10f -> "↷ Right Curl"
-                else -> "↑ Straight Drive"
+            val styleLabel = when (kick.shotStyle) {
+                ShotStyle.ELEVATOR_KNUCKLE -> "⚡ Elevator Knuckle"
+                ShotStyle.CURVE_LEFT -> "↶ Left Curve"
+                ShotStyle.CURVE_RIGHT -> "↷ Right Curve"
+                ShotStyle.STRAIGHT -> "↑ Driven Shot"
             }
+            telemetryPillText.setTextColor(
+                if (kick.shotStyle == ShotStyle.ELEVATOR_KNUCKLE) Color.rgb(235, 130, 255) else Color.rgb(125, 245, 255),
+            )
             telemetryPillText.text = String.format(
                 Locale.US,
                 "%.0f km/h  ·  %.0f RPM  ·  %s",
                 kick.speedKmh,
                 kick.spinRpm,
-                curlLabel,
+                styleLabel,
             )
             telemetryPillText.visibility = View.VISIBLE
             quickRetryButton.visibility = View.VISIBLE

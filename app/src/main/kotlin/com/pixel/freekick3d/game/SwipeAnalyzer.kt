@@ -10,6 +10,13 @@ import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+enum class ShotStyle(val label: String) {
+    STRAIGHT("Driven Shot"),
+    CURVE_LEFT("Left Curve"),
+    CURVE_RIGHT("Right Curve"),
+    ELEVATOR_KNUCKLE("⚡ Elevator Knuckle"),
+}
+
 data class SwipeSample(
     val xPx: Float,
     val yPx: Float,
@@ -20,41 +27,35 @@ data class KickParameters(
     val velocityX: Float,
     val velocityY: Float,
     val velocityZ: Float,
-    val spinX: Float, // Topspin (<0 dips down) / backspin (>0 lifts) in rad/s
+    val spinX: Float, // Topspin (<0 dips down) in rad/s
     val spinY: Float, // Sidespin (>0 bends left -X, <0 bends right +X) in rad/s
-    val spinZ: Float, // Slight rifle spin
+    val spinZ: Float,
     val speedMetersPerSec: Float,
     val speedKmh: Float,
     val spinRpm: Float,
     val sideSpinRpm: Float,
-    val curlNormalized: Float, // -1 (strong right) .. +1 (strong left)
-    val curveWhipSpeedNorm: Float, // 0..1 how fast the curve was drawn
+    val curlNormalized: Float, // -1 (right curve) .. +1 (left curve)
+    val curveWhipSpeedNorm: Float, // 0..1
     val powerNormalized: Float, // 0..1
+    val shotStyle: ShotStyle,
+    val knuckleIntensity: Float, // 0..1 (>0 for Cristiano Elevator Knuckleball!)
+    val knuckleSeed: Float, // Phase seed for authentic vortex-shedding flutter
 )
 
 object SwipeAnalyzer {
-    private const val MIN_UPWARD_DP = 40f
-    private const val MIN_SWIPE_SPEED_DP_PER_SEC = 320f
-    private const val MAX_SWIPE_SPEED_DP_PER_SEC = 2500f
+    private const val MIN_UPWARD_DP = 38f
+    private const val MIN_SWIPE_SPEED_DP_PER_SEC = 220f
+    private const val MAX_SWIPE_SPEED_DP_PER_SEC = 2400f
+    private const val ELEVATOR_POWER_THRESHOLD = 0.72f
 
     /**
-     * Converts a player's screen swipe gesture into physical 3D ball launch velocity (m/s)
-     * and angular spin velocity (rad/s) aligned to the ball-to-goal direction.
-     *
-     * Handles both straight driven swipes (zero sidespin) and curved "C" / ")" / "J" swipes:
-     * - Measures BOTH geometric curvature (bow deviation + tangent turn angle from start to finish)
-     *   AND how fast the curve itself was whipped across the screen.
-     * - Launches the ball slightly outward along the initial part of the "C" so the Magnus
-     *   spin bends it dramatically back inward around the wall into the goal.
-     *
-     * Coordinate system (FIFA meters, Y-up):
-     * - Goal mouth at Z = 0, X in [-3.66, +3.66], Y in [0, 2.44]
-     * - Ball starts at (ballX, 0.11, ballZ) with ballZ > 0
-     * - Forward toward goal is roughly -Z
-     * - Right-hand rule Magnus force: F ~ omega x v
-     *   -> omegaY > 0 curves ball LEFT (-X)   [drawn as ')' curving left]
-     *   -> omegaY < 0 curves ball RIGHT (+X)  [drawn as 'C' curving right]
-     *   -> omegaX < 0 creates TOPSPIN (dips downward -Y)
+     * Converts a player's screen swipe gesture into physical 3D ball launch velocity (m/s),
+     * spin velocity (rad/s), and shot style:
+     * - Gentle/medium straight swipe -> clean placed/driven shot (speed closely tracks swipe speed)
+     * - Fast, dead-straight upward flick -> Cristiano-style Elevator Knuckleball (minimal spin,
+     *   lateral vortex flutter, and sharp late vertical drop under the crossbar!)
+     * - Curved 'C' / ')' swipe -> realistic football banana bend (~0.8m–2.3m), scaled by both
+     *   arc curvature and how fast the curve was drawn.
      */
     fun analyze(
         samples: List<SwipeSample>,
@@ -69,13 +70,11 @@ object SwipeAnalyzer {
         val first = samples.first()
         val last = samples.last()
 
-        // Screen Y increases downward -> upward swipe has positive upPx
         val dxPx = last.xPx - first.xPx
         val upPx = first.yPx - last.yPx
         val upDp = upPx / density
         if (upDp < MIN_UPWARD_DP) return null
 
-        // Total arc path length in dp
         var pathPx = 0f
         for (i in 1 until samples.size) {
             pathPx += hypot(
@@ -86,34 +85,33 @@ object SwipeAnalyzer {
         val pathDp = pathPx / density
         val chordPx = hypot(dxPx.toDouble(), upPx.toDouble()).toFloat().coerceAtLeast(1f)
 
-        val dtSec = ((last.timeMs - first.timeMs) / 1000f).coerceIn(0.055f, 0.85f)
+        // Wide, responsive swipe speed mapping so slow vs fast swipes feel dramatically different!
+        val dtSec = ((last.timeMs - first.timeMs) / 1000f).coerceIn(0.045f, 1.10f)
         val swipeSpeedDp = pathDp / dtSec
-        val powerNorm = ((swipeSpeedDp - MIN_SWIPE_SPEED_DP_PER_SEC) /
+        val rawPower = ((swipeSpeedDp - MIN_SWIPE_SPEED_DP_PER_SEC) /
             (MAX_SWIPE_SPEED_DP_PER_SEC - MIN_SWIPE_SPEED_DP_PER_SEC)).coerceIn(0f, 1f)
+        // Mild S-curve so subtle speed changes in the middle range are strongly felt
+        val powerNorm = rawPower.toDouble().pow(0.92).toFloat().coerceIn(0f, 1f)
 
-        // Scale launch speed naturally with both swipe speed and distance
         val distanceMeters = hypot(ballX.toDouble(), ballZ.toDouble()).toFloat().coerceIn(12f, 35f)
         val distFactor = ((distanceMeters - 15f) / 16f).coerceIn(0f, 1f)
-        val minSpeed = 17.5f + distFactor * 4.5f
-        val maxSpeed = 29.0f + distFactor * 5.8f
+
+        // True wide real-world kick velocity range:
+        // Soft slow swipe: ~13.5 m/s (49 km/h) -> Medium: ~23-26 m/s (85 km/h) -> Fast rocket: ~35.5 m/s (128 km/h)!
+        val minSpeed = 13.5f + distFactor * 2.5f
+        val maxSpeed = 33.5f + distFactor * 3.0f
         val launchSpeed = minSpeed + powerNorm * (maxSpeed - minSpeed)
 
         // Forward direction from ball to goal center (0, 0) in XZ plane
         val forwardX = -ballX / distanceMeters
         val forwardZ = -ballZ / distanceMeters
-        // Right vector in XZ plane facing goal: (-forwardZ, forwardX)
         val rightX = -forwardZ
         val rightZ = forwardX
 
-        // Horizontal aim from overall chord direction
         val horizontalRatio = (dxPx / upPx.coerceAtLeast(1f)).coerceIn(-0.95f, 0.95f)
         val aimYawOffset = atan(horizontalRatio * 0.56f)
 
-        // === ENHANCED CURVATURE + CURVE-SPEED ANALYSIS ===
-        // 1. Signed perpendicular bow from the start->end chord
-        //    Chord C = (dxPx, upPx) in upward-positive coords; Right normal R = (upPx, -dxPx) / chordPx
-        //    - Drawing a 'C' (bulges LEFT, hooks RIGHT): midpoint has signedDev < 0 -> curves RIGHT (spinY < 0)
-        //    - Drawing a ')' (bulges RIGHT, hooks LEFT): midpoint has signedDev > 0 -> curves LEFT (spinY > 0)
+        // === REALISTIC CURVATURE + CURVE-SPEED ANALYSIS ===
         val rx = upPx / chordPx
         val ry = -dxPx / chordPx
 
@@ -136,11 +134,9 @@ object SwipeAnalyzer {
             }
         }
         val avgDev = if (weightTotal > 0f) weightedSumDev / weightTotal else 0f
-        val blendedDev = 0.65f * peakSignedDev + 0.35f * avgDev
+        val blendedDev = 0.60f * peakSignedDev + 0.40f * avgDev
         val bowRatio = (blendedDev / chordPx).coerceIn(-0.65f, 0.65f)
 
-        // 2. Tangent turn angle: compares initial third direction vs final third direction
-        //    Captures both full 'C' arcs and late 'J' hooks!
         var turnAngleRad = 0f
         if (samples.size >= 3) {
             val p1Idx = (samples.size / 3).coerceIn(1, samples.size - 2)
@@ -154,8 +150,6 @@ object SwipeAnalyzer {
             ) {
                 val startHeading = atan2(startDx.toDouble(), startUp.toDouble()).toFloat()
                 val endHeading = atan2(endDx.toDouble(), endUp.toDouble()).toFloat()
-                // Turning LEFT (counter-clockwise on screen: endHeading < startHeading) -> positive left curve
-                // Turning RIGHT (clockwise on screen: endHeading > startHeading) -> negative right curve
                 var delta = startHeading - endHeading
                 while (delta > PI) delta -= (2.0 * PI).toFloat()
                 while (delta < -PI) delta += (2.0 * PI).toFloat()
@@ -163,45 +157,53 @@ object SwipeAnalyzer {
             }
         }
 
-        // Combine bow ratio and turn angle into unified geometric curve (-1..+1)
-        val bowScore = (bowRatio / 0.24f).coerceIn(-1.2f, 1.2f)
-        val turnScore = (turnAngleRad / 0.95f).coerceIn(-1.2f, 1.2f)
-        val rawGeoCurve = (0.60f * bowScore + 0.40f * turnScore).coerceIn(-1.15f, 1.15f)
+        // More natural, less twitchy scaling so drawing a C bends like a real soccer ball
+        val bowScore = (bowRatio / 0.34f).coerceIn(-1.2f, 1.2f)
+        val turnScore = (turnAngleRad / 1.35f).coerceIn(-1.2f, 1.2f)
+        val rawGeoCurve = (0.62f * bowScore + 0.38f * turnScore).coerceIn(-1.1f, 1.1f)
 
-        // 3. Measure HOW FAST the user drew the curve (lateral whip speed around the apex of the C!)
         val lateralSpanDp = (abs(peakSignedDev) * 2f) / density
         val curveSegmentDtSec = run {
             val midSample = samples[peakDevIndex.coerceIn(0, samples.lastIndex)]
             val secondHalfDt = ((last.timeMs - midSample.timeMs) / 1000f).coerceAtLeast(0.03f)
-            (0.55f * dtSec + 0.45f * (secondHalfDt * 2f)).coerceIn(0.055f, 0.85f)
+            (0.55f * dtSec + 0.45f * (secondHalfDt * 2f)).coerceIn(0.05f, 1.0f)
         }
-        val curveWhipDpPerSec = (lateralSpanDp / curveSegmentDtSec) + (abs(turnAngleRad) / dtSec) * 90f
-        val curveWhipSpeedNorm = ((curveWhipDpPerSec - 140f) / 1450f).coerceIn(0f, 1f)
+        val curveWhipDpPerSec = (lateralSpanDp / curveSegmentDtSec) + (abs(turnAngleRad) / dtSec) * 75f
+        val curveWhipSpeedNorm = ((curveWhipDpPerSec - 160f) / 1600f).coerceIn(0f, 1f)
 
-        // Deadzone ensures straight swipes fly cleanly straight with ZERO unintended curve!
-        val isStraight = abs(bowRatio) < 0.042f && abs(turnAngleRad) < 0.14f
+        // Clean straight deadzone (also makes firing straight Cristiano Elevator balls reliable!)
+        val isStraight = abs(bowRatio) < 0.055f && abs(turnAngleRad) < 0.18f
         val curlNorm = if (isStraight) {
             0f
         } else {
             val sign = if (rawGeoCurve >= 0f) 1f else -1f
-            val mag = ((abs(rawGeoCurve) - 0.12f) / 0.85f).coerceIn(0f, 1f)
-            // Curve intensity scales with BOTH arc shape AND how fast the curve was drawn!
-            val speedMultiplier = 0.58f + 0.62f * curveWhipSpeedNorm
-            sign * (mag * speedMultiplier).coerceIn(0f, 1f)
+            val baseMag = ((abs(rawGeoCurve) - 0.14f) / 0.86f).coerceIn(0f, 1f)
+            // Nonlinear ramp: gentle C -> subtle realistic curve; strong fast C -> pro banana bend
+            val shapedMag = baseMag.toDouble().pow(1.22).toFloat()
+            val speedMultiplier = 0.55f + 0.55f * curveWhipSpeedNorm
+            sign * (shapedMag * speedMultiplier).coerceIn(0f, 1f)
         }
 
-        // Launch elevation (pitch) based on upward swipe reach & distance
+        // === CRISTIANO RONALDO ELEVATOR / KNUCKLEBALL DETECTION ===
+        // Triggered by a FAST, DEAD-STRAIGHT upward flick!
+        val isElevatorKnuckle = isStraight && powerNorm >= ELEVATOR_POWER_THRESHOLD
+        val knuckleIntensity = if (isElevatorKnuckle) {
+            ((powerNorm - ELEVATOR_POWER_THRESHOLD) / (1f - ELEVATOR_POWER_THRESHOLD)).coerceIn(0.35f, 1f)
+        } else {
+            0f
+        }
+
+        // Launch elevation (pitch)
         val swipeHeightFrac = (upPx / (screenHeightPx * 0.55f)).coerceIn(0.18f, 1.0f)
-        val basePitchDeg = 12.2f + distFactor * 4.4f
-        val loftDeltaDeg = (swipeHeightFrac - 0.45f) * 14.0f + (1f - powerNorm) * 2.2f
-        val pitchDeg = (basePitchDeg + loftDeltaDeg).coerceIn(9.5f, 27.5f)
+        val basePitchDeg = 12.0f + distFactor * 4.2f
+        val loftDeltaDeg = (swipeHeightFrac - 0.45f) * 13.5f + (1f - powerNorm) * 2.5f
+        // Elevator ball launches slightly higher over the wall so its sudden late plunge dives under the bar!
+        val elevatorLiftBoost = if (isElevatorKnuckle) 2.8f + knuckleIntensity * 1.4f else 0f
+        val pitchDeg = (basePitchDeg + loftDeltaDeg + elevatorLiftBoost).coerceIn(9.0f, 28.5f)
         val pitchRad = Math.toRadians(pitchDeg.toDouble()).toFloat()
 
-        // Launch outward along the initial direction of the "C" so the Magnus spin visibly bends it
-        // dramatically back inward around the wall into the corner!
-        // curlNorm > 0 (curves LEFT) -> start slightly RIGHT (+yaw)
-        // curlNorm < 0 (curves RIGHT) -> start slightly LEFT (-yaw)
-        val curveOutwardLeadRad = curlNorm * (0.16f + 0.07f * distFactor)
+        // Modest realistic outward launch lead on curved shots (matches authentic ~1.0–2.2m bend)
+        val curveOutwardLeadRad = curlNorm * (0.095f + 0.045f * distFactor)
         val effectiveYaw = aimYawOffset + curveOutwardLeadRad
 
         val cosPitch = cos(pitchRad)
@@ -216,17 +218,34 @@ object SwipeAnalyzer {
         val vy = sinPitch * launchSpeed
         val vz = horizDirZ * cosPitch * launchSpeed
 
-        // Sidespin up to 78 rad/s (~745 RPM) on a fast whipping 'C' swipe, 0 on straight swipes!
-        val spinY = curlNorm * (44f + curveWhipSpeedNorm * 22f + powerNorm * 14f)
-
-        // Realistic topspin dip on faster strikes
-        val topspinMag = -(8f + powerNorm * 18f + abs(curlNorm) * 6f)
+        // Spin angular velocities (rad/s)
+        // - Curved shots: realistic 200–580 RPM sidespin + mild topspin
+        // - Elevator Knuckleball: signature NEAR-ZERO spin (~40-90 RPM) just like Cristiano!
+        val spinY = if (isElevatorKnuckle) {
+            0f
+        } else {
+            curlNorm * (30f + curveWhipSpeedNorm * 18f + powerNorm * 12f)
+        }
+        val topspinMag = if (isElevatorKnuckle) {
+            -4.5f // Very low spin so ball floats/wobbles before plummeting!
+        } else {
+            -(6f + powerNorm * 14f + abs(curlNorm) * 4f)
+        }
         val spinX = rightX * topspinMag
         val spinZ = rightZ * topspinMag
 
         val totalOmega = sqrt(spinX * spinX + spinY * spinY + spinZ * spinZ)
         val spinRpm = totalOmega * 60f / (2f * PI.toFloat())
         val sideSpinRpm = abs(spinY) * 60f / (2f * PI.toFloat())
+
+        val style = when {
+            isElevatorKnuckle -> ShotStyle.ELEVATOR_KNUCKLE
+            curlNorm > 0.06f -> ShotStyle.CURVE_LEFT
+            curlNorm < -0.06f -> ShotStyle.CURVE_RIGHT
+            else -> ShotStyle.STRAIGHT
+        }
+
+        val seed = ((first.xPx * 0.017f + last.timeMs % 1000L * 0.01f) % (2f * PI.toFloat()))
 
         return KickParameters(
             velocityX = vx,
@@ -242,24 +261,33 @@ object SwipeAnalyzer {
             curlNormalized = curlNorm,
             curveWhipSpeedNorm = curveWhipSpeedNorm,
             powerNormalized = powerNorm,
+            shotStyle = style,
+            knuckleIntensity = knuckleIntensity,
+            knuckleSeed = seed,
         )
     }
 
     /**
-     * Computes realistic aerodynamic drag + wind-tunnel Magnus lift force (Newtons) on a FIFA size-5 ball.
-     * Uses the real sublinear lift coefficient C_L(S) where spin ratio S = (r * |omega|) / |v|,
-     * producing dramatic, authentic Roberto Carlos / Beckham banana curves on C-swipes while keeping
-     * zero-sidespin straight swipes flying dead straight.
+     * Computes realistic FIFA match-ball aerodynamic forces (Newtons):
+     * 1. Quadratic drag (including lower supercritical drag early on fast Elevator Knuckleballs)
+     * 2. Wind-tunnel Magnus lift force C_L(S) capped at authentic 0.45 so curved balls bend
+     *    realistically (~0.8m–2.2m), never like an unrealistic boomerang.
+     * 3. Cristiano Ronaldo Elevator Knuckleball aerodynamics: when knuckleIntensity > 0,
+     *    adds authentic Karman vortex-shedding lateral flutter + sharp post-apex drag-crisis
+     *    vertical plunge ("elevator drop")!
      */
     fun computeAerodynamicForce(
         vx: Float, vy: Float, vz: Float,
         wx: Float, wy: Float, wz: Float,
         windX: Float = 0f,
+        knuckleIntensity: Float = 0f,
+        flightTimeSec: Float = 0f,
+        flightProgress01: Float = 0f,
+        knuckleSeed: Float = 0f,
     ): FloatArray {
         val airDensity = 1.225f
         val ballRadius = 0.11f
         val area = (PI * ballRadius * ballRadius).toFloat()
-        val cd = 0.22f
 
         val rvx = vx - windX
         val rvy = vy
@@ -267,27 +295,29 @@ object SwipeAnalyzer {
         val speed = sqrt(rvx * rvx + rvy * rvy + rvz * rvz)
         if (speed < 0.08f) return floatArrayOf(0f, 0f, 0f)
 
-        // 1. Quadratic aerodynamic drag: F_drag = -0.5 * rho * Cd * A * |v| * v
+        // Drag coefficient: authentic drag crisis on fast Elevator Knuckleball (low early, spikes past midpoint!)
+        val cd = if (knuckleIntensity > 0.01f) {
+            if (flightProgress01 < 0.48f) 0.16f else 0.34f
+        } else {
+            0.22f
+        }
+
+        // 1. Quadratic aerodynamic drag
         val dragFactor = -0.5f * airDensity * cd * area * speed
         val dragX = dragFactor * rvx
         val dragY = dragFactor * rvy
         val dragZ = dragFactor * rvz
 
-        // 2. Real soccer Magnus lift force: F_magnus = 0.5 * rho * A * C_L * |v|^2 * normalize(omega x v)
-        //    Split sidespin (wy) and topspin (wx, wz) so curved banana shots have strong lateral bend
-        //    without over-dipping into the ground!
+        // 2. Realistic soccer Magnus lift force (capped at wind-tunnel C_L <= 0.45!)
         var magX = 0f
         var magY = 0f
         var magZ = 0f
-
         val qArea = 0.5f * airDensity * area * speed * speed
 
-        // Lateral curve from sidespin (wy)
         val absWy = abs(wy)
         if (absWy > 0.5f) {
-            val spinRatioLat = (ballRadius * absWy / speed).coerceIn(0f, 0.9f)
-            // Tuned FIFA banana-kick lift curve (up to ~0.78 C_L at 700 RPM -> ~3.2-4.4m bend!)
-            val clLat = (1.68f * spinRatioLat.toDouble().pow(0.64).toFloat()).coerceAtMost(0.82f)
+            val spinRatioLat = (ballRadius * absWy / speed).coerceIn(0f, 0.85f)
+            val clLat = (0.94f * spinRatioLat.toDouble().pow(0.70).toFloat()).coerceAtMost(0.45f)
             val cx = wy * rvz
             val cz = -wy * rvx
             val cLen = sqrt(cx * cx + cz * cz)
@@ -298,11 +328,10 @@ object SwipeAnalyzer {
             }
         }
 
-        // Vertical topspin dip from (wx, wz)
         val topSpinMag = sqrt(wx * wx + wz * wz)
         if (topSpinMag > 0.5f) {
             val spinRatioVert = (ballRadius * topSpinMag / speed).coerceIn(0f, 0.7f)
-            val clVert = (0.72f * spinRatioVert.toDouble().pow(0.70).toFloat()).coerceAtMost(0.32f)
+            val clVert = (0.58f * spinRatioVert.toDouble().pow(0.72).toFloat()).coerceAtMost(0.26f)
             val cy = wz * rvx - wx * rvz
             val cLen = abs(cy)
             if (cLen > 1e-4f) {
@@ -311,7 +340,27 @@ object SwipeAnalyzer {
             }
         }
 
-        return floatArrayOf(dragX + magX, dragY + magY, dragZ + magZ)
+        // 3. Cristiano Elevator Knuckleball force:
+        //    - Subtle lateral vortex-shedding flutter mid-flight
+        //    - Dramatic late vertical plunge ("elevator drop") after passing the wall (~48%..95% flight)!
+        var knuckX = 0f
+        var knuckY = 0f
+        if (knuckleIntensity > 0.01f && flightTimeSec > 0.10f) {
+            // Multi-harmonic unpredictable lateral flutter (~2.2 N peak -> ~0.35m late swerve wobble)
+            val wobbleWave = sin(flightTimeSec * 15.5f + knuckleSeed) +
+                0.55f * sin(flightTimeSec * 25.0f + knuckleSeed * 1.7f)
+            val flutterEnvelope = sin((flightProgress01.coerceIn(0f, 1f)) * PI).toFloat()
+            knuckX = wobbleWave * flutterEnvelope * 1.85f * knuckleIntensity
+
+            // Sharp late "elevator" plunge once ball climbs over the wall!
+            if (flightProgress01 > 0.44f) {
+                val dropRamp = ((flightProgress01 - 0.44f) / 0.30f).coerceIn(0f, 1f)
+                // ~4.6 N extra downward aerodynamic drop (~10.7 m/s^2 extra plunge!)
+                knuckY = -4.6f * dropRamp * knuckleIntensity
+            }
+        }
+
+        return floatArrayOf(dragX + magX + knuckX, dragY + magY + knuckY, dragZ + magZ)
     }
 
     fun yawTowardGoal(ballX: Float, ballZ: Float): Float =

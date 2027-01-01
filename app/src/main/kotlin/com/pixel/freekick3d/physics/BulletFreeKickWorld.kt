@@ -27,6 +27,7 @@ import com.badlogic.gdx.utils.Disposable
 import com.pixel.freekick3d.game.KickParameters
 import com.pixel.freekick3d.game.LevelConfig
 import com.pixel.freekick3d.game.LevelRepository
+import com.pixel.freekick3d.game.ShotStyle
 import com.pixel.freekick3d.game.SwipeAnalyzer
 import kotlin.math.PI
 import kotlin.math.abs
@@ -66,6 +67,7 @@ data class TrailPoint(
     val z: Float,
     val speedNorm: Float,
     val curlIntensity: Float,
+    val isKnuckle: Boolean = false,
 )
 
 data class ShotDetails(
@@ -528,7 +530,8 @@ class BulletFreeKickWorld(
         ballBody.linearVelocity = Vector3(params.velocityX, params.velocityY, params.velocityZ)
         ballBody.angularVelocity = Vector3(params.spinX, params.spinY, params.spinZ)
 
-        currentTrail.add(TrailPoint(level.ballX, BALL_RADIUS, level.ballZ, params.powerNormalized, abs(params.curlNormalized)))
+        val isKnuckle = params.shotStyle == ShotStyle.ELEVATOR_KNUCKLE
+        currentTrail.add(TrailPoint(level.ballX, BALL_RADIUS, level.ballZ, params.powerNormalized, abs(params.curlNormalized), isKnuckle))
         captureReplayFrame()
     }
 
@@ -568,8 +571,10 @@ class BulletFreeKickWorld(
                         trailSampleAccum = 0f
                         val spd = ballBody.linearVelocity.len()
                         val spdNorm = ((spd - 10f) / 24f).coerceIn(0f, 1f)
-                        val curlInt = abs(lastKick?.curlNormalized ?: 0f)
-                        currentTrail.add(TrailPoint(tmpPos.x, tmpPos.y, tmpPos.z, spdNorm, curlInt))
+                        val kick = lastKick
+                        val curlInt = abs(kick?.curlNormalized ?: 0f)
+                        val isKnuckle = kick?.shotStyle == ShotStyle.ELEVATOR_KNUCKLE
+                        currentTrail.add(TrailPoint(tmpPos.x, tmpPos.y, tmpPos.z, spdNorm, curlInt, isKnuckle))
                     }
                     evaluateShotOutcome()
                 } else {
@@ -629,10 +634,16 @@ class BulletFreeKickWorld(
         if (tmpPos.y > BALL_RADIUS + 0.02f) {
             tmpVel.set(ballBody.linearVelocity)
             tmpAngVel.set(ballBody.angularVelocity)
+            val kick = lastKick
+            val progress01 = ((level.ballZ - tmpPos.z) / level.ballZ.coerceAtLeast(1f)).coerceIn(0f, 1.2f)
             val force = SwipeAnalyzer.computeAerodynamicForce(
                 vx = tmpVel.x, vy = tmpVel.y, vz = tmpVel.z,
                 wx = tmpAngVel.x, wy = tmpAngVel.y, wz = tmpAngVel.z,
                 windX = level.windX,
+                knuckleIntensity = kick?.knuckleIntensity ?: 0f,
+                flightTimeSec = flightTimeSec,
+                flightProgress01 = progress01,
+                knuckleSeed = kick?.knuckleSeed ?: 0f,
             )
             tmpForce.set(force[0], force[1], force[2])
             ballBody.applyCentralForce(tmpForce)
@@ -910,9 +921,10 @@ class BulletFreeKickWorld(
         }
 
         val curlLabel = when {
-            kick == null || abs(kick.curlNormalized) < 0.08f || bendMeters < 0.25f -> "Straight Drive"
-            kick.curlNormalized > 0f -> "Left Banana Curl"
-            else -> "Right Banana Curl"
+            kick?.shotStyle == ShotStyle.ELEVATOR_KNUCKLE -> "⚡ Elevator Knuckle"
+            kick == null || abs(kick.curlNormalized) < 0.06f || bendMeters < 0.25f -> "Straight Drive"
+            kick.curlNormalized > 0f -> "Left Curve"
+            else -> "Right Curve"
         }
 
         val placementLabel = when {

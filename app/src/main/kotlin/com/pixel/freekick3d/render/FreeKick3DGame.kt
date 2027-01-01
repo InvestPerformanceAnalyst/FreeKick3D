@@ -30,6 +30,7 @@ import com.pixel.freekick3d.game.GameSaveManager
 import com.pixel.freekick3d.game.KickParameters
 import com.pixel.freekick3d.game.LevelConfig
 import com.pixel.freekick3d.game.LevelRepository
+import com.pixel.freekick3d.game.ShotStyle
 import com.pixel.freekick3d.game.SwipeAnalyzer
 import com.pixel.freekick3d.game.SwipeSample
 import com.pixel.freekick3d.physics.BulletFreeKickWorld
@@ -1165,12 +1166,20 @@ class FreeKick3DGame(
                 shapeRenderer.color = Color(1f, 1f, 1f, 0.28f * frac)
                 shapeRenderer.line(a.x, a.y, a.z, b.x, b.y, b.z)
             } else {
-                // High-curl shots glow bright gold-orange; straight drives glow crisp electric cyan!
-                val curlGlow = b.curlIntensity.coerceIn(0f, 1f)
-                val r = (0.12f + 0.88f * frac).coerceAtLeast(curlGlow * 0.95f)
-                val g = 0.94f - 0.22f * frac * (0.4f + 0.6f * curlGlow)
-                val bl = (1.0f - 0.82f * frac) * (1f - 0.55f * curlGlow)
-                shapeRenderer.color = Color(r, g, bl, 0.94f)
+                if (b.isKnuckle) {
+                    // Electric violet -> crimson-gold trail for Cristiano Elevator Knuckleball!
+                    val r = 0.78f + 0.22f * frac
+                    val g = 0.22f + 0.35f * (1f - frac)
+                    val bl = 1.0f - 0.55f * frac
+                    shapeRenderer.color = Color(r, g, bl, 0.96f)
+                } else {
+                    // Curved shots glow bright gold-orange; straight drives glow crisp electric cyan!
+                    val curlGlow = b.curlIntensity.coerceIn(0f, 1f)
+                    val r = (0.12f + 0.88f * frac).coerceAtLeast(curlGlow * 0.95f)
+                    val g = 0.94f - 0.22f * frac * (0.4f + 0.6f * curlGlow)
+                    val bl = (1.0f - 0.82f * frac) * (1f - 0.55f * curlGlow)
+                    shapeRenderer.color = Color(r, g, bl, 0.94f)
+                }
                 shapeRenderer.line(a.x, a.y, a.z, b.x, b.y, b.z)
                 shapeRenderer.line(a.x, a.y + 0.032f, a.z, b.x, b.y + 0.032f, b.z)
                 shapeRenderer.line(a.x, a.y - 0.032f, a.z, b.x, b.y - 0.032f, b.z)
@@ -1192,7 +1201,6 @@ class FreeKick3DGame(
         shapeRenderer.projectionMatrix.setToOrtho2D(0f, 0f, w, h)
         shapeRenderer.begin(ShapeRenderer.ShapeType.Filled)
 
-        // Live preview of whether the finger is currently drawing a curve!
         val previewKick = SwipeAnalyzer.analyze(
             samples = swipeSamples,
             screenWidthPx = w,
@@ -1202,6 +1210,7 @@ class FreeKick3DGame(
             ballZ = physicsWorld.level.ballZ,
         )
         val curlStrength = abs(previewKick?.curlNormalized ?: 0f)
+        val isKnucklePreview = previewKick?.shotStyle == ShotStyle.ELEVATOR_KNUCKLE
 
         val count = swipeSamples.size
         for (i in 1 until count) {
@@ -1209,14 +1218,22 @@ class FreeKick3DGame(
             val b = swipeSamples[i]
             val t = i.toFloat() / count.toFloat()
             val radius = (3.5f + 7.0f * t) * screenDensity
-            val r = (0.15f + 0.85f * t).coerceAtLeast(curlStrength)
-            val g = 0.95f - 0.30f * t * curlStrength
-            val bl = (1.0f - 0.70f * t) * (1f - 0.65f * curlStrength)
-            shapeRenderer.color = Color(r, g, bl, 0.35f + 0.58f * t)
+            if (isKnucklePreview) {
+                shapeRenderer.color = Color(0.86f, 0.28f + 0.25f * (1f - t), 1.0f - 0.35f * t, 0.40f + 0.56f * t)
+            } else {
+                val r = (0.15f + 0.85f * t).coerceAtLeast(curlStrength)
+                val g = 0.95f - 0.30f * t * curlStrength
+                val bl = (1.0f - 0.70f * t) * (1f - 0.65f * curlStrength)
+                shapeRenderer.color = Color(r, g, bl, 0.35f + 0.58f * t)
+            }
             shapeRenderer.rectLine(a.xPx, h - a.yPx, b.xPx, h - b.yPx, radius)
         }
         val tip = swipeSamples.last()
-        shapeRenderer.color = if (curlStrength > 0.25f) Color(1f, 0.72f, 0.12f, 0.98f) else Color(0.25f, 0.96f, 1f, 0.95f)
+        shapeRenderer.color = when {
+            isKnucklePreview -> Color(0.92f, 0.32f, 1.0f, 0.98f)
+            curlStrength > 0.22f -> Color(1f, 0.72f, 0.12f, 0.98f)
+            else -> Color(0.25f, 0.96f, 1f, 0.95f)
+        }
         shapeRenderer.circle(tip.xPx, h - tip.yPx, 10.5f * screenDensity)
 
         shapeRenderer.end()
